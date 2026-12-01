@@ -798,10 +798,17 @@ class DinoV3ProjFeatureExtractor(nn.Module):
         """Lazy-load pretrained NAF model."""
         if self.naf_model is None:
             import torch.hub
+            from ....modules import naf_torch
             device = next(self.model.parameters()).device
-            self.naf_model = torch.hub.load(
-                "valeoai/NAF", "naf", pretrained=True, device=device, trust_repo=True
-            )
+            # where natten cannot be imported (ROCm: no AMD build), NAF is built on the torch attention, as the
+            # staged engine does (staged/builders.py)
+            with naf_torch.natten_stand_in() as missing:
+                if missing:
+                    print(f"[NAF] natten cannot be imported ({missing}): NAF is built with the torch attention",
+                          flush=True)
+                self.naf_model = torch.hub.load(
+                    "valeoai/NAF", "naf", pretrained=True, device=device, trust_repo=True
+                )
             self.naf_model.eval()
             self.naf_model.requires_grad_(False)
         
