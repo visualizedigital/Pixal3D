@@ -558,6 +558,40 @@ def _merged(earlier: dict, added: dict) -> dict:
             "summary": f"{old.get('summary', '')}; added {added.get('summary', '')}"}
 
 
+def _calibrate_rocm(device: Any, version: int) -> int:
+    """Warm representative Pixal3D and Hi3D decoder sizes without loading either set of weights.
+    Keep existing cache entries. A new size can still tune on demand. In particular, do not use
+    these few sizes as a nearest-size calibration for split-K on much larger props.
+    """
+    import torch
+    from pixal3d import calibration
+    from pixal3d.modules.sparse.conv import tuning
+
+    # (input channels, output channels): representative log2(row count) from the RX 9070 XT
+    # prop runs. The last ten widths occur in Hi3D. calibrate_conv bounds each key's memory.
+    sizes = {
+        (1024, 1024): 12, (1024, 4096): 12, (512, 512): 14, (512, 2048): 14,
+        (256, 256): 16, (256, 1024): 16, (128, 128): 17, (128, 512): 17,
+        (64, 64): 19, (64, 16): 19, (128, 32): 19, (256, 64): 17, (512, 128): 15,
+        (1056, 1056): 12, (256, 1056): 12, (4224, 128): 14, (32, 512): 14,
+        (512, 256): 15, (256, 128): 16, (512, 8): 14, (256, 8): 16,
+        (128, 8): 18, (128, 40): 19,
+    }
+    props = torch.cuda.get_device_properties(device)
+    record = {"version": version, "card": props.name, "arch": props.gcnArchName.split(":")[0],
+              "torch": str(torch.__version__), "hip": torch.version.hip}
+    grid = {shape: (bucket, bucket) for shape, bucket in sizes.items()}
+    progress(0, "warming Pixal3D and Hi3D sparse convolutions on ROCm")
+    result = _timed("rocm_flex_gemm", lambda: tuning.calibrate(device, say=say, grid=grid, drop=False), record)
+    record["complete"] = bool(result and result.get("keys"))
+    where = calibration.save(record)
+    if record["complete"]:
+        progress(1, f"{result['summary']}; kept in {where}")
+        return 0
+    say(f"warm-up incomplete; remaining sizes tune on first use (record in {where})")
+    return 1
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Calibrate Pixal3D for this PC's graphics card (once, at install).")
     ap.add_argument("--version", type=int, default=1, help="the calibration's version (the installer's)")
@@ -580,11 +614,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     if only:
         skip |= set(steps) - only
 
-    progress(SHARE["start"], "checking that the graphics card is free (close heavy programs: Blender, games, videos, "
-                              "Photoshop)")
-    quiet = Quiet(args.quiet_wait)
-    quiet.wait()
-
     import torch
 
     from pixal3d import calibration
@@ -593,6 +622,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         say("PyTorch cannot use the graphics card: nothing calibrated")
         return 2
     device = torch.device("cuda", torch.cuda.current_device())
+    if torch.version.hip:
+        if "convolutions" in skip:
+            say("ROCm uses flex_gemm; the requested CUDA calibration steps do not apply")
+            return 0
+        return _calibrate_rocm(device, args.version)
+
+    progress(SHARE["start"], "checking that the graphics card is free (close heavy programs: Blender, games, videos, "
+                              "Photoshop)")
+    quiet = Quiet(args.quiet_wait)
+    quiet.wait()
+
     driver = _query("driver_version")
     earlier = calibration.load() or {}
     attempts = int(earlier.get("attempts") or 0) + 1 if not earlier.get("complete") else 1

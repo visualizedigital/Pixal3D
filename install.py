@@ -156,8 +156,8 @@ CODE_DIR = get_current_script_dir()
 # Keep every download inside the app folder so the install stays portable.
 # The launcher must export the same two variables, otherwise the runtime will
 # look in the user-wide caches instead and download everything a second time.
-HF_HOME = CODE_DIR / "models"
-TORCH_HOME = CODE_DIR / "models" / "torch"
+HF_HOME = CODE_DIR / "MODELS"
+TORCH_HOME = HF_HOME / "torch"
 
 
 def check_python_version():
@@ -362,7 +362,7 @@ def download_models():
     gated too, so both are mirrored as plain zips and loaded from MODELS/ instead
     (see pixal3d/utils/local_models.py).
     """
-    models_dir = CODE_DIR / "MODELS"
+    models_dir = HF_HOME
     models_dir.mkdir(exist_ok=True)
 
     MODELS = [
@@ -434,7 +434,7 @@ def download_hf_models(include_mv: bool = False, workers: int = HF_DEFAULT_WORKE
         (MOGE_REPO, None),
     ]
     # DINOv3 comes from MODELS/dinov3; only pull the mirror repo if that failed.
-    if not (CODE_DIR / "MODELS" / "dinov3" / "config.json").exists():
+    if not (HF_HOME / "dinov3" / "config.json").exists():
         repos.append((DINOV3_REPO, None))
 
     for repo_id, allow_patterns in repos:
@@ -705,20 +705,25 @@ def verify_installation():
     """Verify installation."""
     try:
         import torch
-        print(f"\nVerification successful.")
+        print("\nVerifying Pixal3D")
         print(f"PyTorch version: {torch.__version__}")
-        print(f"CUDA Available: {torch.cuda.is_available()}")
+        hip = torch.version.hip
+        backend = "ROCm" if hip else "CUDA"
+        print(f"{backend} available: {torch.cuda.is_available()}")
 
         ok = True
         if torch.cuda.is_available():
-            print(f"CUDA version: {torch.version.cuda}")
-            cc = torch.cuda.get_device_capability()
-            print(f"GPU: {torch.cuda.get_device_name(0)} (sm_{cc[0]}{cc[1]})")
+            print(f"{backend} version: {hip or torch.version.cuda}")
+            print(f"GPU: {torch.cuda.get_device_name(0)}")
 
             # moge.model.v2 rather than plain `moge`: it's the only import that
             # actually exercises the utils3d_moge wiring.
-            required = ["cumesh", "flex_gemm", "o_voxel", "nvdiffrast", "nvdiffrec_render", "pixal3d_kernels",
+            required = ["cumesh", "flex_gemm", "o_voxel", "nvdiffrast", "nvdiffrec_render",
                         "utils3d", "moge.model.v2"]
+            if hip:
+                print("[OK] Using PyTorch SDPA and PyTorch NAF attention on ROCm.")
+            else:
+                required.extend(("pixal3d_kernels", "flash_attn"))
             for mod in required:
                 try:
                     __import__(mod)
@@ -734,22 +739,12 @@ def verify_installation():
                       "during generation. Re-run install.py to replace the wheel.")
                 ok = False
 
-            # Attention: flash_attn on Ampere+ (it imports on every card), torch SDPA below sm_80.
-            try:
-                __import__("flash_attn")
-                print("[OK] flash_attn detected.")
-            except ImportError:
-                print("[ERROR] No attention backend available (need flash_attn).")
-                ok = False
-
-            # NATTEN drives the NAF upsampler; without libnatten the shape/tex
-            # stages have no high-res DINOv3 features to condition on.
-            try:
-                import natten
-                print(f"[OK] natten {natten.__version__} detected (HAS_LIBNATTEN={getattr(natten, 'HAS_LIBNATTEN', '?')}).")
-            except ImportError:
-                print("[WARNING] natten not found - NAF cannot be built without it (its attention module imports "
-                      "natten; below sm_80 the engine runs that attention in plain torch, but the import must work).")
+            if not hip:
+                try:
+                    import natten
+                    print(f"[OK] natten {natten.__version__} detected.")
+                except ImportError:
+                    print("[WARNING] natten not found - NAF needs it on CUDA.")
 
         try:
             from PIL import Image
