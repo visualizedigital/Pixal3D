@@ -15,8 +15,9 @@ runs cond_lr, lr, upsample and hr (parts.applies):
 then cond_hr (the texture's conditioning alone), tex and finish as for a Pixal3D prop, the mesh being Hi3D's.
 
 The sampler's kernels follow Pixal3D's switches (`accelerate`, `int8_convert`): PIXAL3D_FUSED the fused elementwise
-chains, PIXAL3D_SAGE the int8 self-attention, PIXAL3D_INT8 the blocks' linears as int8 GEMMs (PIXAL3D_HI3D_INT8=off
-turns Hi3D's alone off); spconv's kernel choices come from the install's calibration record
+chains, PIXAL3D_SAGE the CUDA int8 attention (PIXAL3D_HI3D_INT8_ATTN=on opts in on HIP),
+PIXAL3D_INT8 the blocks' linears as int8 GEMMs (PIXAL3D_HI3D_INT8=off turns Hi3D's alone off);
+spconv's kernel choices come from the install's calibration record
 (`_restore_spconv_choices`); the blocks keep the picture's K/V through a pass where the cap has the room
 (`_kv_cache_fits`; the same bits).
 
@@ -386,9 +387,9 @@ def accelerate(device: str) -> None:
     """Hi3D's sampler kernels, chosen once a process at its first pass (and spconv's kernel choices restored from
     the calibration record), under Pixal3D's own switches as Pixal3D reads them: the fused elementwise chains
     (sparc3d's SPARC3D_FUSED kernels) where PIXAL3D_FUSED is its default "rounded" (modules.fused.MODE), the int8
-    self-attention on sm_80+ cards where PIXAL3D_SAGE is on (modules.sage.from_env). Both check themselves on the
-    card first and stand down if that fails. The sampler's bit-identical savings (SPARC3D_FAST) are sparc3d's own
-    default; the int8 GEMMs are chosen at load (`int8_convert`)."""
+    attention on sm_80+ cards where PIXAL3D_SAGE is on, or on gfx1201 with PIXAL3D_HI3D_INT8_ATTN=on.
+    Both check themselves on the card first and stand down if that fails. The sampler's bit-identical savings
+    (SPARC3D_FAST) are sparc3d's own default; the int8 GEMMs are chosen at load (`int8_convert`)."""
     global _kernels_chosen
     if _kernels_chosen:
         return
@@ -400,12 +401,20 @@ def accelerate(device: str) -> None:
     accel.FUSED = fused.MODE == "rounded"
     card = torch.device(device)
     _restore_spconv_choices(card)
-    if card.type != "cuda" or not sage.from_env() or torch.cuda.get_device_capability(card) < (8, 0):
+    if card.type != "cuda":
         return
+    if torch.version.hip:
+        switch = "PIXAL3D_HI3D_INT8_ATTN"
+        if os.environ.get(switch, "").strip().lower() not in {"on", "1", "true", "yes"}:
+            return
+    else:
+        switch = "PIXAL3D_SAGE"
+        if not sage.from_env() or torch.cuda.get_device_capability(card) < (8, 0):
+            return
     from sparc3d.nn.sparse.attention import int8_attention
 
     if int8_attention.install(device=card):
-        print("[HI3D] the transformer's self- and cross-attention run int8 (q, k) with fp16 P.V (PIXAL3D_SAGE)",
+        print(f"[HI3D] the transformer's self- and cross-attention run int8 (q, k) with fp16 P.V ({switch})",
               flush=True)
     else:
         print(f"[HI3D] int8 self-attention is off on this card: {int8_attention.state().get('why')}", flush=True)
@@ -450,16 +459,34 @@ def sample(transformer: Any, steps: Any, cond_tokens: torch.Tensor, coords: torc
     (_kv_cache_fits)."""
     from sparc3d.nn import accel
 
+    trace = os.environ.get("PIXAL3D_HI3D_ATTN_TRACE") == "1"
+    if trace:
+        started = time.perf_counter()
     accelerate(device)
     pipe = _pipeline(transformer, steps, device)
     pipe.progress_callback = lambda event: tick(event.step, event.num_inference_steps)
     accel.KV_CACHE = bool(kv_cache)
+    hook = None
+    if trace:
+        # Block 0 sees the downsampled query rows and the actual image context. Tensor shapes are on the host.
+        def record_shape(module, args):
+            query, context = args
+            print(f"[HI3D] attention pass {index + 1}: queries={query.feats.shape[0]} keys={context.shape[1]} "
+                  f"heads={module.num_heads} dim={module.head_dim}", flush=True)
+            hook.remove()
+
+        hook = transformer.blocks[0].cross_attn.register_forward_pre_hook(record_shape)
     try:
         latents = pipe._sample_latents(transformer, cond_tokens, coords, STRUCTURES[index], STEPS, generator,
                                        pass_index=index, num_passes=total)
     finally:
         accel.KV_CACHE = False
-    return latents.coords.cpu(), latents.feats.float().cpu()
+        if hook is not None:
+            hook.remove()
+    result = latents.coords.cpu(), latents.feats.float().cpu()
+    if trace:
+        print(f"[HI3D] sampling pass {index + 1}: {time.perf_counter() - started:.3f} s", flush=True)
+    return result
 
 
 def decode(vae: Any, coords: torch.Tensor, feats: torch.Tensor, index: int, device: str,
