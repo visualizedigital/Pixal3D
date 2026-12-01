@@ -15,7 +15,7 @@ runs cond_lr, lr, upsample and hr (parts.applies):
 then cond_hr (the texture's conditioning alone), tex and finish as for a Pixal3D prop, the mesh being Hi3D's.
 
 The sampler's kernels follow Pixal3D's switches (`accelerate`, `int8_convert`): PIXAL3D_FUSED the fused elementwise
-chains, PIXAL3D_SAGE the CUDA int8 attention (PIXAL3D_HI3D_INT8_ATTN=on opts in on HIP),
+chains, PIXAL3D_SAGE the CUDA int8 attention (PIXAL3D_HI3D_INT8_ATTN=off selects SDPA on gfx1201),
 PIXAL3D_INT8 the blocks' linears as int8 GEMMs (PIXAL3D_HI3D_INT8=off turns Hi3D's alone off);
 spconv's kernel choices come from the install's calibration record
 (`_restore_spconv_choices`); the blocks keep the picture's K/V through a pass where the cap has the room
@@ -387,7 +387,8 @@ def accelerate(device: str) -> None:
     """Hi3D's sampler kernels, chosen once a process at its first pass (and spconv's kernel choices restored from
     the calibration record), under Pixal3D's own switches as Pixal3D reads them: the fused elementwise chains
     (sparc3d's SPARC3D_FUSED kernels) where PIXAL3D_FUSED is its default "rounded" (modules.fused.MODE), the int8
-    attention on sm_80+ cards where PIXAL3D_SAGE is on, or on gfx1201 with PIXAL3D_HI3D_INT8_ATTN=on.
+    attention on sm_80+ cards where PIXAL3D_SAGE is on, or by default on gfx1201 (PIXAL3D_HI3D_INT8_ATTN=off
+    selects SDPA). Hi3D's int8 self-check verifies the supported HIP architecture.
     Both check themselves on the card first and stand down if that fails. The sampler's bit-identical savings
     (SPARC3D_FAST) are sparc3d's own default; the int8 GEMMs are chosen at load (`int8_convert`)."""
     global _kernels_chosen
@@ -405,7 +406,7 @@ def accelerate(device: str) -> None:
         return
     if torch.version.hip:
         switch = "PIXAL3D_HI3D_INT8_ATTN"
-        if os.environ.get(switch, "").strip().lower() not in {"on", "1", "true", "yes"}:
+        if os.environ.get(switch, "auto").strip().lower() not in {"", "auto", "on", "1", "true", "yes"}:
             return
     else:
         switch = "PIXAL3D_SAGE"
