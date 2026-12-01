@@ -68,6 +68,14 @@ ASSUMED = {"ampere": (8, 6), "turing": (7, 5), "pascal": (6, 1)}     # the card 
 ATTENTION_FROM = {"flash_attn": (8, 0), "xformers": (7, 5), "sdpa": (0, 0)}
 ATTENTION_ORDER = ("flash_attn", "sdpa")
 
+# ROCm (AMD) builds of torch answer get_device_capability with the GPU's gfx version: (12, 0) for gfx1201 (RX 90xx),
+# so every capability check below would take an RDNA4 card for an RTX 50xx. On ROCm the profile stays "ampere" (bf16
+# torso, Triton kernels behind their self-checks, flex_gemm convolutions: all run on AMD), but the libraries without
+# AMD kernels are left out: attention runs on SDPA unless an attention package that imports is installed (a ROCm
+# flash_attn), NAF on plain torch (natten has no ROCm build; builders.py stands in for it when it cannot be
+# imported), and SageAttention is off unless PIXAL3D_SAGE asks for it (modules/sage.py from_env).
+ROCM = bool(getattr(torch.version, "hip", None))
+
 
 @dataclass(frozen=True)
 class Profile:
@@ -111,6 +119,8 @@ def name_for(cc: Optional[tuple[int, int]]) -> str:
 
 
 def _make(name: str, cc: Optional[tuple[int, int]]) -> Profile:
+    if name == "ampere" and ROCM:
+        return Profile(name, cc, torch.bfloat16, "sdpa", "flex_gemm", True, True, True)
     if name == "ampere":
         return Profile(name, cc, torch.bfloat16, "flash_attn", "flex_gemm", True, True, False)
     if name == "turing":
@@ -163,7 +173,11 @@ def profile() -> Profile:
             # memory access a few seconds into the ss flow. torch reads this at its first addmm; the hub sets it for
             # the card's processes too (gpu.pixal3d_card_env)
             os.environ.setdefault("DISABLE_ADDMM_CUDA_LT", "1")
-        if _profile.name != "ampere" or forced:
+        if ROCM:
+            arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "?") if torch.cuda.is_available() else "?"
+            print(f"[PRECISION] ROCm ({arch}, HIP {torch.version.hip}): the ampere profile with attention "
+                  f"{_profile.attention}, NAF in torch, convolutions {_profile.conv}", flush=True)
+        elif _profile.name != "ampere" or forced:
             sm = f"sm_{cc[0]}{cc[1]}" if cc else "no card"
             print(f"[PRECISION] {_profile.name} profile ({sm}{', PIXAL3D_PRECISION' if forced else ''}): the flows' "
                   f"torso in {_profile.torso_name}, attention {_profile.attention}, convolutions {_profile.conv}, "
@@ -196,12 +210,35 @@ def model_args(args: dict) -> dict:
 
 def attention_backend(wanted: str) -> str:
     """`wanted` where its kernels run on this card, else the profile's backend (one line printed)."""
+    if ROCM:
+        return _rocm_attention(wanted)
     cc = profile().capability
     lowest = ATTENTION_FROM.get(wanted)
     if lowest is None or cc is None or cc >= lowest:
         return wanted
     chosen = profile().attention
     print(f"[PRECISION] the attention backend {wanted} has no kernels for sm_{cc[0]}{cc[1]}: {chosen} runs instead",
+          flush=True)
+    return chosen
+
+
+_ATTENTION_PACKAGE = {"flash_attn": "flash_attn", "flash_attn_3": "flash_attn_interface",
+                      "flash_attn_4": "flash_attn.cute", "xformers": "xformers"}
+
+
+def _rocm_attention(wanted: str) -> str:
+    """On ROCm: `wanted` when it needs no package (sdpa, naive) or its package imports (a ROCm build of flash_attn),
+    else SDPA (one line printed)."""
+    package = _ATTENTION_PACKAGE.get(wanted)
+    if package is None:
+        return wanted
+    try:
+        __import__(package)
+        return wanted
+    except Exception as exc:       # noqa: BLE001 - a missing package and a CUDA-only library that does not load alike
+        why = f"{type(exc).__name__}"
+    chosen = profile().attention
+    print(f"[PRECISION] the attention backend {wanted} cannot be used on ROCm ({why}): {chosen} runs instead",
           flush=True)
     return chosen
 

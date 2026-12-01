@@ -220,7 +220,8 @@ def from_env() -> bool:
     """PIXAL3D_SAGE as a bool (the config modules call this once, when they are imported)."""
     text = os.environ.get("PIXAL3D_SAGE", "").strip().lower()
     if text == "":
-        return DEFAULT
+        # ROCm: the SageAttention wheel is CUDA-only; its Triton kernels are untried on AMD (PIXAL3D_SAGE=triton)
+        return DEFAULT and not getattr(torch.version, "hip", None)
     if text in _ON or text in _KERNELS:
         return True
     if text not in _OFF and text not in _warned:
