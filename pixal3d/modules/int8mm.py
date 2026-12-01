@@ -411,6 +411,16 @@ def _build():
     import triton.language as tl
     from triton.language.extra import libdevice
 
+    if getattr(torch.version, "hip", None):
+        # ROCm: Triton's AMD libdevice has no rint; nearbyint is the same round-half-to-even (Spellcast3D's port)
+        @triton.jit
+        def rint(x):
+            return libdevice.nearbyint(x)
+    else:
+        @triton.jit
+        def rint(x):
+            return rint(x)
+
     @triton.jit
     def round_bf16(x):
         # as modules/fused.py: x rounded to the nearest bf16 (ties to even) by integer arithmetic on the bits
@@ -423,7 +433,7 @@ def _build():
         # one fp32 row (masked lanes 0) -> int8 + its scale; torch.round(y * (127 / amax)) bit for bit
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-30)
         inv = tl.div_rn(127.0, amax)
-        q = tl.minimum(tl.maximum(libdevice.rint(y * inv), -127.0), 127.0)
+        q = tl.minimum(tl.maximum(rint(y * inv), -127.0), 127.0)
         tl.store(Q + row * stride_q + cols, q.to(tl.int8), mask=mask)
         tl.store(S + row, tl.div_rn(amax, 127.0))
 
@@ -449,7 +459,7 @@ def _build():
                 x = x * tl.load(SM + cols, mask=gmask[:, None], other=1.0).to(tl.float32)
             amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-30)
             inv = tl.div_rn(tl.full([NG], 127.0, tl.float32), amax)
-            q = tl.minimum(tl.maximum(libdevice.rint(x * inv[:, None]), -127.0), 127.0)
+            q = tl.minimum(tl.maximum(rint(x * inv[:, None]), -127.0), 127.0)
             tl.store(Q + row * stride_q + cols, q.to(tl.int8), mask=gmask[:, None])
             tl.store(S + row * stride_s + g, tl.div_rn(amax, tl.full([NG], 127.0, tl.float32)), mask=gmask)
 
@@ -500,7 +510,7 @@ def _build():
             gmask = g < C // GROUP
             amax = tl.maximum(tl.max(tl.abs(y2), axis=1), 1e-30)
             inv = tl.div_rn(tl.full([NG], 127.0, tl.float32), amax)
-            q = tl.minimum(tl.maximum(libdevice.rint(y2 * inv[:, None]), -127.0), 127.0)
+            q = tl.minimum(tl.maximum(rint(y2 * inv[:, None]), -127.0), 127.0)
             tl.store(Q + row * stride_q + c2, q.to(tl.int8), mask=gmask[:, None])
             tl.store(S + row * stride_s + g, tl.div_rn(amax, tl.full([NG], 127.0, tl.float32)), mask=gmask)
 
@@ -589,7 +599,7 @@ def _build():
             if OUT == 2:
                 amax = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-30)
                 inv = tl.div_rn(tl.full([BLOCK_M], 127.0, tl.float32), amax)
-                q = tl.minimum(tl.maximum(libdevice.rint(y * inv[:, None]), -127.0), 127.0)
+                q = tl.minimum(tl.maximum(rint(y * inv[:, None]), -127.0), 127.0)
                 tl.store(c_ptrs, q.to(tl.int8), mask=mask)
                 tl.store(QS + rm.to(tl.int64) * stride_qsm + pid_n,
                          tl.div_rn(amax, tl.full([BLOCK_M], 127.0, tl.float32)), mask=rm < M)
