@@ -473,8 +473,11 @@ def download_naf():
             calling_fn=None, verbose=True, skip_validation=False,
         )
     except TypeError:
-        # Older/newer torch tweak this private signature; the public path also works.
-        torch.hub.load(NAF_HUB_REPO, "naf", pretrained=False, device="cpu", trust_repo=True)
+        # Older/newer torch tweak this private signature; the public path also works. It imports NAF's code, which
+        # imports natten: where natten cannot be imported (ROCm: no AMD build), the engine's torch stand-in serves.
+        from pixal3d.modules import naf_torch
+        with naf_torch.natten_stand_in():
+            torch.hub.load(NAF_HUB_REPO, "naf", pretrained=False, device="cpu", trust_repo=True)
 
     torch.hub.load_state_dict_from_url(NAF_CHECKPOINT, progress=True, map_location="cpu")
     print("  NAF ready.")
