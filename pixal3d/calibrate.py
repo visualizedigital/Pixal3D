@@ -330,7 +330,8 @@ def _warm_hi3d(device: Any, stages: Optional[dict] = None) -> int:
     calls = 0
     with torch.no_grad():
         g = torch.Generator(device=device).manual_seed(0)
-        if int8.policy() is not None and int8.available(device):
+        linear_enabled = int8.hi3d_enabled() if torch.version.hip else int8.policy() is not None
+        if linear_enabled and int8.available(device):
             int8_linear.install(int8mm)
             rules = int8_linear.POLICIES[int8_linear.DEFAULT_POLICY]
             layers = {"qkv": (2112, 6336), "out": (2112, 2112)}
@@ -401,6 +402,9 @@ def _warm_hi3d(device: Any, stages: Optional[dict] = None) -> int:
                 calls += 1
         if stages is not None:
             stages["hi3d_voxelize"] = calls - previous
+            from sparc3d.ops.triton.row_product import warm_row_products
+            stages["hi3d_row_product"] = warm_row_products(device)
+            calls += stages["hi3d_row_product"]
     torch.cuda.synchronize(device)
     return calls
 
@@ -606,6 +610,8 @@ def _rocm_triton(device: Any) -> dict:
     disabled = {}
     if int8.policy() is None:
         disabled.update(int8_layers="PIXAL3D_INT8", hi3d_int8="PIXAL3D_INT8")
+    elif not int8.hi3d_enabled():
+        disabled["hi3d_int8"] = "PIXAL3D_HI3D_INT8"
     if fused.MODE == "off":
         disabled["fused"] = "PIXAL3D_FUSED"
     if fused.MODE != "rounded":
@@ -631,7 +637,7 @@ def _rocm_triton(device: Any) -> dict:
             torch.cuda.empty_cache()
     stages = {}
     _warm_hi3d(device, stages)
-    for name in ("hi3d_int8", "hi3d_fused", "hi3d_attention", "hi3d_voxelize"):
+    for name in ("hi3d_int8", "hi3d_fused", "hi3d_attention", "hi3d_voxelize", "hi3d_row_product"):
         if name not in disabled:
             # Each Hi3D family increments only after its own gate and successful calls.
             checks[name] = stages.get(name, 0) > 0
@@ -770,7 +776,7 @@ def _calibrate_rocm(device: Any, version: int, skip: set[str]) -> int:
     record = {"version": version, "card": props.name, "arch": props.gcnArchName.split(":")[0],
               "torch": str(torch.__version__), "hip": torch.version.hip}
     record["switches"] = {key: os.environ.get(key, "").strip().lower()
-                         for key in ("PIXAL3D_INT8", "PIXAL3D_FUSED", "PIXAL3D_HI3D_INT8_ATTN")}
+                         for key in ("PIXAL3D_INT8", "PIXAL3D_FUSED", "PIXAL3D_HI3D_INT8", "PIXAL3D_HI3D_INT8_ATTN")}
     earlier = calibration.load() or {}
     if all(earlier.get(key) == value for key, value in record.items()):
         record.update({key: earlier[key] for key in ("triton", "flex_gemm") if isinstance(earlier.get(key), dict)})
@@ -789,7 +795,8 @@ def _calibrate_rocm(device: Any, version: int, skip: set[str]) -> int:
         # shape and dtype for row counts outside the install's memory budget.
         _timed("flex_gemm", lambda: _rocm_cached_step(lambda: _rocm_conv(device, grid, vae, props.name)), record)
     triton = record.get("triton") or {}
-    sampler_ok = triton.get("ok") is True and bool(triton.get("cache_files"))
+    product_cached = any(Path(k).name == "_row_product.hsaco" for k in triton.get("cache_files", {}))
+    sampler_ok = triton.get("ok") is True and product_cached
     result = record.get("flex_gemm") or {}
     conv_ok = result.get("ok") is True and bool(result.get("cache_keys"))
     record["complete"] = conv_ok and sampler_ok

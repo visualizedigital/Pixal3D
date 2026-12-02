@@ -137,7 +137,7 @@ def int8_convert(model: Any) -> Any:
     finest pass about a third faster; judged end to end like the other kernels."""
     from ..modules import int8
 
-    if int8.policy() is None or os.environ.get("PIXAL3D_HI3D_INT8", "").strip().lower() in int8._OFF:
+    if not int8.hi3d_enabled():
         return model
     try:
         device = next(model.parameters()).device

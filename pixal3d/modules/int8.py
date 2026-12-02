@@ -151,6 +151,11 @@ def policy() -> Optional[str]:
     return from_env()
 
 
+def hi3d_enabled() -> bool:
+    """Hi3D's linears follow the flow policy with a separate opt-out."""
+    return policy() is not None and os.environ.get("PIXAL3D_HI3D_INT8", "").strip().lower() not in _OFF
+
+
 def set_mode(mode: Optional[str | bool]) -> None:
     """A policy name, True (DEFAULT_POLICY), False / "off", or None (back to the environment's answer), for the
     networks converted from now on; networks already converted stay as they are."""
