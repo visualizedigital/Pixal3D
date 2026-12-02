@@ -419,7 +419,7 @@ def _build():
     else:
         @triton.jit
         def rint(x):
-            return rint(x)
+            return libdevice.rint(x)
 
     @triton.jit
     def round_bf16(x):
