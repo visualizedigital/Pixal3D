@@ -414,9 +414,12 @@ def accelerate(device: str) -> None:
             return
     from sparc3d.nn.sparse.attention import int8_attention
 
-    if int8_attention.install(device=card):
-        print(f"[HI3D] the transformer's self- and cross-attention run int8 (q, k) with fp16 P.V ({switch})",
-              flush=True)
+    # Hi3D checkouts predating DEFAULT_PV_F16 use fp16 block sums by default.
+    pv_f16 = getattr(int8_attention, "DEFAULT_PV_F16", True)
+    if int8_attention.install(pv_f16=pv_f16, device=card):
+        accumulation = "fp16 block sums added in fp32" if pv_f16 else "fp32 accumulation"
+        print(f"[HI3D] the transformer's self- and cross-attention run int8 (q, k) "
+              f"with fp16 P and V, {accumulation} ({switch})", flush=True)
     else:
         print(f"[HI3D] int8 self-attention is off on this card: {int8_attention.state().get('why')}", flush=True)
 
