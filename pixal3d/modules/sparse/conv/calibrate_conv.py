@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple
 
 import torch
 
@@ -58,25 +58,25 @@ def max_splitk(n: int, co: int, sms: int) -> int:
     return 2 ** (top - 1)
 
 
-def key_mib(n: int, ci: int, co: int, sms: int) -> float:
+def key_mib(n: int, ci: int, co: int, sms: int, value_bytes: int = 2) -> float:
     """MiB of the card one key's calibration takes at n rows: features, output, weight, bias, the neighbour cache
     (map, codes, order) with what its building adds (hash map, binary codes and their sort), the coords, and the
     split kernel's float32 partial sums at the largest SPLITK the wrapper offers (with their sum)."""
-    tables = n * (ci + co) * 2 + co * V * ci * 2
+    tables = (n * (ci + co) + co * V * ci) * value_bytes
     cache = n * (V * 4 + 4 + 8) + n * 64 + n * 16
     splitk = max_splitk(n, co, sms)
     split = (splitk + 1) * n * co * 4 if splitk > 1 else 0
     return (tables + cache + split) / 2**20
 
 
-def rows_for(logn: int, ci: int, co: int, sms: int) -> Optional[int]:
+def rows_for(logn: int, ci: int, co: int, sms: int, value_bytes: int = 2) -> Optional[int]:
     """The rows a key is calibrated at: the bucket's geometric middle, fewer where that would take more than
     MAX_KEY_MIB (down to 2^logn), None when even 2^logn would."""
     lo, hi = 1 << logn, (1 << (logn + 1)) - 1
     n = min(hi, int(round(2 ** (logn + 0.5))))
-    while n > lo and key_mib(n, ci, co, sms) > MAX_KEY_MIB:
+    while n > lo and key_mib(n, ci, co, sms, value_bytes) > MAX_KEY_MIB:
         n = max(lo, int(n * 0.9))
-    return None if key_mib(n, ci, co, sms) > MAX_KEY_MIB else n
+    return None if key_mib(n, ci, co, sms, value_bytes) > MAX_KEY_MIB else n
 
 
 # ------------------------------------------------------------------------------------------------ synthetic levels
@@ -161,9 +161,10 @@ def _other_rows(n: int, logn: int) -> Optional[int]:
     return other if other >= (1 << logn) else None
 
 
-def _one(n: int, logn: int, ci: int, co: int, seed: int, device: Any, masked: Callable) -> None:
+def _one(n: int, logn: int, ci: int, co: int, seed: int, device: Any, masked: Callable,
+         dtype: torch.dtype = torch.float16) -> None:
     """One key: a synthetic level of n rows, its neighbour cache (lean_cache.build, as the decoders build it), random
-    float16 tables, then the two calls the decoders make: the whole level through flex_gemm's convolution (the
+    tables in the decoder's dtype, then the two calls the decoders make: the whole level through flex_gemm's convolution (the
     split-K wrapper: its SPLITK, and the tiles under it), and the masked kernel's own function (chunked.conv_rows:
     the boxes' and slabs' convolutions, SPLITK 1). Each tunes what its tuners do not hold yet. Then both calls once
     on the level's first _other_rows rows (the same key, nothing to tune): the chosen tiles compiled for a row count
@@ -178,10 +179,10 @@ def _one(n: int, logn: int, ci: int, co: int, seed: int, device: Any, masked: Ca
         cache = lean_cache.build(coords, shape, (3, 3, 3), (1, 1, 1))
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
-        feats = torch.randn(n, ci, device=device, dtype=torch.float16, generator=gen)
-        weight = torch.randn(co, 3, 3, 3, ci, device=device, dtype=torch.float16, generator=gen)
+        feats = torch.randn(n, ci, device=device, dtype=dtype, generator=gen)
+        weight = torch.randn(co, 3, 3, 3, ci, device=device, dtype=dtype, generator=gen)
         weight.mul_(1.0 / math.sqrt(V * ci))
-        bias = torch.randn(co, device=device, dtype=torch.float16, generator=gen).mul_(0.1)
+        bias = torch.randn(co, device=device, dtype=dtype, generator=gen).mul_(0.1)
         out, _ = sparse_submanifold_conv3d(feats, coords, shape, weight, bias, cache, (1, 1, 1))
         del out
         out = masked(feats, weight.reshape(co, V, ci), bias, cache.neighbor_map, cache.sorted_idx,
@@ -201,7 +202,8 @@ def _one(n: int, logn: int, ci: int, co: int, seed: int, device: Any, masked: Ca
 
 
 def run(device: Any, say: Callable[[str], None] = print, grid: Optional[Dict[Tuple[int, int], Tuple[int, int]]] = None,
-        drop: bool = True, pause: Optional[Callable[[], None]] = None) -> dict:
+        drop: bool = True, pause: Optional[Callable[[], None]] = None,
+        fp32_shapes: Collection[Tuple[int, int]] = ()) -> dict:
     """Tune every key of `grid` (GRID by default) through flex_gemm's own tuners and save them into its cache file
     (once, at the end, only when every key was done: a run that fails or is interrupted leaves the file as it was and
     the tuners as they were); with `drop` the three tuners' entries of this card are replaced by the calibrated keys
@@ -245,8 +247,11 @@ def run(device: Any, say: Callable[[str], None] = print, grid: Optional[Dict[Tup
             for (ci, co), (lo, hi) in grid.items():
                 fam_began = time.perf_counter()
                 done = 0
+                # Hi3D's VAE also runs these convolutions in fp32. The split count is
+                # shared, but the tile key and compiled code include the tensor dtypes.
+                dtypes = (torch.float16, torch.float32) if (ci, co) in fp32_shapes else (torch.float16,)
                 for logn in range(lo, hi + 1):
-                    n = rows_for(logn, ci, co, sms)
+                    n = rows_for(logn, ci, co, sms, 4 if (ci, co) in fp32_shapes else 2)
                     if n is None:
                         skipped.append({"key": f"2^{logn} {family(ci, co)}", "why": f"over {MAX_KEY_MIB} MiB"})
                         continue
@@ -257,7 +262,8 @@ def run(device: Any, say: Callable[[str], None] = print, grid: Optional[Dict[Tup
                     torch.cuda.reset_peak_memory_stats(device)
                     failed = None
                     try:
-                        _one(n, logn, ci, co, 7919 * logn + 31 * ci + co, device, masked)
+                        for dtype in dtypes:
+                            _one(n, logn, ci, co, 7919 * logn + 31 * ci + co, device, masked, dtype)
                     except torch.OutOfMemoryError as exc:
                         failed = str(exc).splitlines()[0][:160]
                     torch.cuda.empty_cache()

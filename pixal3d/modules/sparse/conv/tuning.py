@@ -306,7 +306,13 @@ def nearest(cache: dict, name: str, key: str) -> Optional[Tuple[str, Any]]:
                   f"cache file holds no calibrated entry of it: tuning at first use (calibrate again: start "
                   f"Spellcast3D's installer)", flush=True)
         return None
-    return best[1], dict.__getitem__(cache, best[1])
+    config = dict.__getitem__(cache, best[1])
+    if name == "splitk" and torch.version.hip and config["SPLITK"] > 1:
+        # ROCm measures representative sizes. A split chosen at a few thousand
+        # rows can allocate multi-GiB partial sums on a large Hi3D decode. The
+        # masked kernel (one split) was also measured for every calibrated size.
+        return best[1], {"SPLITK": 1}
+    return best[1], config
 
 
 _warned_gone: set = set()
@@ -383,7 +389,7 @@ def choice(logn: int, ci: int, co: int, v: int = 27) -> dict:
 
 
 def calibrate(device: Any, say: Callable[[str], None] = print, pause: Optional[Callable[[], None]] = None,
-              grid: Optional[dict] = None, drop: bool = True) -> dict:
+              grid: Optional[dict] = None, drop: bool = True, fp32_shapes: Sequence[tuple] = ()) -> dict:
     """Tune every convolution size the decoders can meet on this card, once (the install's calibration, `python -m
     pixal3d.calibrate`, on a quiet card): flex_gemm's own tuners through the functions the decoders call, with the
     steady benchmark and EXTRA_CONFIGS, saved into flex_gemm's cache file; this card's earlier entries of the three
@@ -393,6 +399,6 @@ def calibrate(device: Any, say: Callable[[str], None] = print, pause: Optional[C
     "summary" in one line. `pause()` runs before each key (the caller checks the card is still quiet)."""
     from . import calibrate_conv
 
-    found = calibrate_conv.run(device, say=say, pause=pause, grid=grid, drop=drop)
+    found = calibrate_conv.run(device, say=say, pause=pause, grid=grid, drop=drop, fp32_shapes=fp32_shapes)
     forget_grid()
     return found

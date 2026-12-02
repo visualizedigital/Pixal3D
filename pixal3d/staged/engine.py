@@ -207,6 +207,12 @@ class StagedEngine:
         wave_size: props that go through the parts together (None: the options' value; 0: all of them)."""
         if self._store is not None:
             raise RuntimeError("the staged engine runs one batch at a time")
+        if torch.version.hip and torch.device(self.device).type == "cuda":
+            # A Hi3D-first batch calls flex_gemm before Pixal3D constructs its
+            # first SparseConv3d. Install the shared calibrated lookup for both.
+            from ..modules.sparse.conv import tuning
+
+            tuning.install()
         store_factory = self._store_factory
         if store_factory is None:
             from .store import PropStore as store_factory

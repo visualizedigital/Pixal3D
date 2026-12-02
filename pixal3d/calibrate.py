@@ -245,7 +245,7 @@ def _triton(device: Any) -> dict:
     done["fused"] = bool(fused._check(device)) if precision.torso() == torch.bfloat16 else "not used: the torso is "         + precision.profile().torso_name
     ok, why = int8mm.ready(device)
     done["int8"] = bool(ok) if ok else f"off: {why}"
-    if ok and int8mm.gemm_path() == "triton":        # fc1's tile for this card (the same bits whichever serves)
+    if ok and not torch.version.hip and int8mm.gemm_path() == "triton":  # CUDA fc1 tile race
         try:
             done["int8_tiles"] = int8mm.calibrate_fc1_tiles(device)
         except Exception as exc:        # noqa: BLE001 - the shipped tile serves
@@ -355,11 +355,38 @@ def _warm_hi3d(device: Any) -> int:
                 gamma = torch.ones(22, 96, device=device, dtype=torch.float32)
                 sparc_fused.rope_rms_(qkv, torch.polar(torch.ones_like(angles), angles), gamma, gamma, 96 ** 0.5)
                 calls += 3
-        if torch.cuda.get_device_capability(device) >= (8, 0) and int8_attention.self_check(device)[0]:
+                if torch.version.hip:
+                    sparc_fused.norm_modulate_quant(x, 1e-6, scale1=x[0], shift=x[1])
+                    sparc_fused.norm_modulate_quant(x, 1e-6, weight=weight, bias=weight)
+                    sparc_fused.gated_residual(x, x, x[0])
+                    calls += 3
+        if torch.version.hip:
+            from pixal3d.staged import hi3d
+
+            hi3d.accelerate(str(device))  # the launcher's architecture, user switch and numerical self-check
+            warm_attention = int8_attention.state()["ok"]
+        else:
+            warm_attention = torch.cuda.get_device_capability(device) >= (8, 0) and int8_attention.self_check(device)[0]
+        if warm_attention:
             for rows in WARM_ROWS:
                 qkv = torch.randn(rows, 3, 22, 96, device=device, dtype=torch.float16, generator=g)
                 q, k, v = qkv.unbind(1)
                 int8_attention.attention(q, k, v)
+                calls += 1
+                if torch.version.hip:
+                    # The image context has packed KV, while self-attention has packed QKV.
+                    kv = torch.randn(2917, 2, 22, 96, device=device, dtype=q.dtype, generator=g)
+                    int8_attention.attention(q.contiguous(), *kv.unbind(1))
+                    calls += 1
+        if torch.version.hip:
+            from sparc3d.ops.triton.voxelize import coarse_voxelize
+
+            # Grid resolution is a Triton specialization. A single triangle
+            # compiles the usual grids. Adaptive retries can still JIT a new resolution.
+            vertices = torch.tensor([[1., 1., 1.], [2., 1., 1.], [1., 2., 1.]], device=device)
+            faces = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
+            for resolution in (*hi3d.STRUCTURES, 1024, 1536):
+                coarse_voxelize(vertices, faces, resolution)
                 calls += 1
     torch.cuda.synchronize(device)
     return calls
@@ -558,11 +585,8 @@ def _merged(earlier: dict, added: dict) -> dict:
             "summary": f"{old.get('summary', '')}; added {added.get('summary', '')}"}
 
 
-def _calibrate_rocm(device: Any, version: int) -> int:
-    """Warm representative Pixal3D and Hi3D decoder sizes without loading either set of weights.
-    Keep existing cache entries. A new size can still tune on demand. In particular, do not use
-    these few sizes as a nearest-size calibration for split-K on much larger props.
-    """
+def _calibrate_rocm(device: Any, version: int, skip: set[str]) -> int:
+    """Warm the launcher's Triton kernels and representative sizes for flex_gemm's calibrated lookup."""
     import torch
     from pixal3d import calibration
     from pixal3d.modules.sparse.conv import tuning
@@ -580,15 +604,32 @@ def _calibrate_rocm(device: Any, version: int) -> int:
     props = torch.cuda.get_device_properties(device)
     record = {"version": version, "card": props.name, "arch": props.gcnArchName.split(":")[0],
               "torch": str(torch.__version__), "hip": torch.version.hip}
+    earlier = calibration.load() or {}
+    if all(earlier.get(key) == value for key, value in record.items()):
+        record.update({key: earlier[key] for key in ("triton", "flex_gemm") if key in earlier})
     grid = {shape: (bucket, bucket) for shape, bucket in sizes.items()}
-    progress(0, "warming Pixal3D and Hi3D sparse convolutions on ROCm")
-    result = _timed("rocm_flex_gemm", lambda: tuning.calibrate(device, say=say, grid=grid, drop=False), record)
-    record["complete"] = bool(result and result.get("keys"))
+    # The bunker's VAE used these ten widths in fp32. The sampler, shape
+    # encoder and Pixal3D decoder also need the fp16 tiles above.
+    vae = ((32, 512), (512, 512), (512, 8), (512, 256), (256, 256),
+           (256, 8), (256, 128), (128, 128), (128, 8), (128, 40))
+    if "triton" not in skip:
+        progress(0, "compiling the Pixal3D and Hi3D sampler kernels on ROCm")
+        _timed("triton", lambda: _triton(device), record)
+    if "convolutions" not in skip:
+        progress(0.2, "warming Pixal3D and Hi3D sparse convolutions in fp16 and fp32")
+        # The runtime reads this section to find a measured tile of the same
+        # shape and dtype for row counts outside the install's memory budget.
+        _timed("flex_gemm", lambda: tuning.calibrate(device, say=say, grid=grid, drop=False, fp32_shapes=vae), record)
+    triton = record.get("triton") or {}
+    sampler_ok = bool(triton.get("warmed")) and all("error" not in step for step in triton["warmed"].values())
+    result = record.get("flex_gemm") or {}
+    conv_ok = len(result.get("keys", ())) == len(grid)
+    record["complete"] = conv_ok and sampler_ok
     where = calibration.save(record)
-    if record["complete"]:
-        progress(1, f"{result['summary']}; kept in {where}")
+    if (conv_ok or "convolutions" in skip) and (sampler_ok or "triton" in skip):
+        progress(1, f"{result.get('summary', 'sampler kernels compiled')}; kept in {where}")
         return 0
-    say(f"warm-up incomplete; remaining sizes tune on first use (record in {where})")
+    say(f"warm-up incomplete; see the per-kernel results in {where}")
     return 1
 
 
@@ -623,10 +664,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     device = torch.device("cuda", torch.cuda.current_device())
     if torch.version.hip:
-        if "convolutions" in skip:
+        if {"triton", "convolutions"} <= skip:
             say("ROCm uses flex_gemm; the requested CUDA calibration steps do not apply")
             return 0
-        return _calibrate_rocm(device, args.version)
+        return _calibrate_rocm(device, args.version, skip)
 
     progress(SHARE["start"], "checking that the graphics card is free (close heavy programs: Blender, games, videos, "
                               "Photoshop)")
