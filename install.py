@@ -584,6 +584,20 @@ def install_dependencies(args):
     check_python_version()
 
     try:
+        if args.models_only:
+            try:
+                import torch
+            except ImportError:
+                torch = None
+            if torch is not None and torch.version.hip:
+                # The hub and its optional multi-view job share these model pins and offline refs.
+                sys.path.insert(0, str(CODE_DIR.parent))
+                from spellcast.install import pixal_models
+                pixal_models.ensure(HF_HOME)
+                if args.mv or all((pixal_models.snapshot(HF_HOME, PIXAL3D_REPO) / rel).is_file()
+                                  for rel in pixal_models.PINS["multi_view"]):
+                    pixal_models.ensure(HF_HOME, mv=True)
+                return
         connected, error_msg = check_connectivity()
         if not connected:
             print(f"Error: Internet connectivity check failed: {error_msg}")

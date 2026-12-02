@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import shutil
 import subprocess
@@ -309,7 +310,7 @@ def _warm_int8(device: Any) -> int:
     return calls
 
 
-def _warm_hi3d(device: Any) -> int:
+def _warm_hi3d(device: Any, stages: Optional[dict] = None) -> int:
     """Hi3D's Triton kernels at its transformer's widths (2112 channels, 22 x 96 heads, 8448 hidden): the int8
     layers of the shipped policy on Pixal3D's int8mm, sparc3d's fused norm / rope chains and its int8 attention,
     each through its own self-check first; nothing where Hi3D's code is not on this PC."""
@@ -344,7 +345,11 @@ def _warm_hi3d(device: Any) -> int:
             for rows in WARM_ROWS:
                 mlp(torch.randn(rows, 2112, device=device, dtype=torch.float16, generator=g))
                 calls += 1
-        if sparc_fused.check(device)[0]:
+        if stages is not None:
+            stages["hi3d_int8"] = calls
+        previous = calls
+        from pixal3d.modules import fused
+        if (stages is None or fused.MODE == "rounded") and sparc_fused.check(device)[0]:
             weight = torch.ones(2112, device=device, dtype=torch.float32)
             for rows in WARM_ROWS:
                 x = torch.randn(rows, 2112, device=device, dtype=torch.float16, generator=g)
@@ -360,6 +365,9 @@ def _warm_hi3d(device: Any) -> int:
                     sparc_fused.norm_modulate_quant(x, 1e-6, weight=weight, bias=weight)
                     sparc_fused.gated_residual(x, x, x[0])
                     calls += 3
+        if stages is not None:
+            stages["hi3d_fused"] = calls - previous
+        previous = calls
         if torch.version.hip:
             from pixal3d.staged import hi3d
 
@@ -378,6 +386,9 @@ def _warm_hi3d(device: Any) -> int:
                     kv = torch.randn(2917, 2, 22, 96, device=device, dtype=q.dtype, generator=g)
                     int8_attention.attention(q.contiguous(), *kv.unbind(1))
                     calls += 1
+        if stages is not None:
+            stages["hi3d_attention"] = calls - previous
+        previous = calls
         if torch.version.hip:
             from sparc3d.ops.triton.voxelize import coarse_voxelize
 
@@ -388,6 +399,8 @@ def _warm_hi3d(device: Any) -> int:
             for resolution in (*hi3d.STRUCTURES, 1024, 1536):
                 coarse_voxelize(vertices, faces, resolution)
                 calls += 1
+        if stages is not None:
+            stages["hi3d_voxelize"] = calls - previous
     torch.cuda.synchronize(device)
     return calls
 
@@ -585,11 +598,163 @@ def _merged(earlier: dict, added: dict) -> dict:
             "summary": f"{old.get('summary', '')}; added {added.get('summary', '')}"}
 
 
+def _rocm_triton(device: Any) -> dict:
+    import torch
+    from pixal3d.modules import fused, int8, int8mm, naf_sliced
+    from pixal3d.modules.sparse.conv import codes
+
+    disabled = {}
+    if int8.policy() is None:
+        disabled.update(int8_layers="PIXAL3D_INT8", hi3d_int8="PIXAL3D_INT8")
+    if fused.MODE == "off":
+        disabled["fused"] = "PIXAL3D_FUSED"
+    if fused.MODE != "rounded":
+        disabled["hi3d_fused"] = "PIXAL3D_FUSED"
+    if os.environ.get("PIXAL3D_HI3D_INT8_ATTN", "auto").strip().lower() not in ("", "auto", "on", "1", "true", "yes"):
+        disabled["hi3d_attention"] = "PIXAL3D_HI3D_INT8_ATTN"
+    if not naf_sliced.FUSED_ROPE:
+        disabled["rope"] = "FUSED_ROPE"
+    if not codes.ENABLED:
+        disabled["codes"] = "codes.ENABLED"
+
+    checks, warmed = {}, {}
+    for name, check, step in (
+        ("int8_layers", lambda: int8mm.ready(device)[0], _warm_int8),
+        ("fused", lambda: fused._check(device), _warm_fused),
+        ("codes", lambda: codes._usable(torch.zeros(1, device=device), 27), _warm_codes),
+        ("rope", lambda: True, _warm_rope),  # warm_rope runs its numerical check before returning a call.
+    ):
+        if name not in disabled:
+            checks[name] = bool(check())
+            warmed[name] = {"calls": step(device) if checks[name] else 0}
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+    stages = {}
+    _warm_hi3d(device, stages)
+    for name in ("hi3d_int8", "hi3d_fused", "hi3d_attention", "hi3d_voxelize"):
+        if name not in disabled:
+            # Each Hi3D family increments only after its own gate and successful calls.
+            checks[name] = stages.get(name, 0) > 0
+            warmed[name] = {"calls": stages.get(name, 0)}
+    return {"checks": checks, "warmed": warmed, "disabled": disabled,
+            "ok": all(checks.values()) and all(step["calls"] > 0 for step in warmed.values())}
+
+
+def _rocm_cached_step(step: Callable) -> dict:
+    """Triton's compilation listener sees both newly compiled kernels and disk-cache hits."""
+    from triton import knobs
+
+    cache = Path(os.environ["TRITON_CACHE_DIR"])
+    entries = {}
+    previous = knobs.compilation.listener
+
+    def observed(**event):
+        if previous:
+            previous(**event)
+        for name, location in event["metadata_group"].items():
+            path = Path(location)
+            if name.endswith((".hsaco", ".json")):
+                entries[path.relative_to(cache).as_posix()] = path.stat().st_size
+            if name.endswith(".json"):
+                group = path.with_name("__grp__" + path.name)
+                entries[group.relative_to(cache).as_posix()] = group.stat().st_size
+
+    knobs.compilation.listener = observed
+    try:
+        result = step()
+    finally:
+        knobs.compilation.listener = previous
+    result["cache_files"] = entries
+    result["ok"] = result.get("ok", True) and any(k.endswith(".hsaco") for k in entries)
+    return result
+
+
+def _repair_rocm_caches(earlier, card):
+    """Let Triton recompile broken groups and flex_gemm retune changed tiles, preserving other entries."""
+    cache = Path(os.environ["TRITON_CACHE_DIR"])
+    for section in ("triton", "flex_gemm"):
+        files = (earlier.get(section) or {}).get("cache_files", {})
+        if not isinstance(files, dict):
+            continue
+        for name, size in files.items():
+            rel = Path(name)
+            if len(rel.parts) != 2 or rel.is_absolute() or ".." in rel.parts:
+                continue
+            path = cache / rel
+            if path.is_file() and path.stat().st_size == size:
+                continue
+            # Triton accepts a disk hit if metadata exists, even if the group lost its binary.
+            group = path if path.name.startswith("__grp__") else path.with_name("__grp__" + path.stem + ".json")
+            group.unlink(missing_ok=True)
+    path = Path(os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"])
+    if not path.is_file():
+        return
+    from filelock import FileLock
+
+    with FileLock(str(path) + ".lock"):
+        try:
+            choices = json.loads(path.read_text())
+            if not isinstance(choices, dict) or not isinstance(choices.get(card, {}), dict):
+                raise ValueError("invalid flex_gemm cache")
+        except ValueError:
+            path.replace(path.with_suffix(".invalid.json"))
+            return
+        old = (earlier.get("flex_gemm") or {}).get("cache_keys", {})
+        if not isinstance(old, dict):
+            return
+        changed = False
+        for name, entries in old.items():
+            tuner = choices.get(card, {}).get(name, {})
+            if not isinstance(tuner, dict):
+                del choices[card][name]
+                changed = True
+                continue
+            if not isinstance(entries, dict):
+                continue
+            for key, value in entries.items():
+                if key in tuner and tuner[key] != value:
+                    del tuner[key]
+                    changed = True
+        if changed:
+            tmp = path.with_suffix(".repair.tmp")
+            tmp.write_text(json.dumps(choices))
+            os.replace(tmp, path)
+
+
+def _rocm_conv(device, grid, vae, card):
+    from pixal3d.modules.sparse.conv import tuning
+
+    result = tuning.calibrate(device, say=say, grid=grid, drop=False, fp32_shapes=vae)
+    cache = json.loads(Path(os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"]).read_text())[card]
+    required, half, single, wrappers = {}, set(), set(), set()
+    for name, (module, attr) in tuning.TUNERS.items():
+        full = f"flex_gemm.kernels.triton.spconv.{module}.{attr}"
+        for key, config in cache[full].items():
+            parsed = tuning.parse_key(name, key)
+            if parsed is None:
+                continue
+            bucket, (ci, co, volume, *rest) = parsed
+            shape = (ci, co)
+            if shape not in grid or grid[shape][0] != bucket or volume != 27:
+                continue
+            required.setdefault(full, {})[key] = config
+            if name == "splitk":
+                wrappers.add(shape)
+            elif name == "masked":
+                if rest[1] == "torch.float32":
+                    single.add(shape)
+                elif rest[1] == "torch.float16":
+                    half.add(shape)
+    result["cache_keys"] = required
+    result["ok"] = (not result["skipped"] and len(result["keys"]) == len(grid) and
+                    wrappers == half == set(grid) and set(vae) <= single)
+    return result
+
+
 def _calibrate_rocm(device: Any, version: int, skip: set[str]) -> int:
     """Warm the launcher's Triton kernels and representative sizes for flex_gemm's calibrated lookup."""
     import torch
     from pixal3d import calibration
-    from pixal3d.modules.sparse.conv import tuning
 
     # (input channels, output channels): representative log2(row count) from the RX 9070 XT
     # prop runs. The last ten widths occur in Hi3D. calibrate_conv bounds each key's memory.
@@ -604,9 +769,12 @@ def _calibrate_rocm(device: Any, version: int, skip: set[str]) -> int:
     props = torch.cuda.get_device_properties(device)
     record = {"version": version, "card": props.name, "arch": props.gcnArchName.split(":")[0],
               "torch": str(torch.__version__), "hip": torch.version.hip}
+    record["switches"] = {key: os.environ.get(key, "").strip().lower()
+                         for key in ("PIXAL3D_INT8", "PIXAL3D_FUSED", "PIXAL3D_HI3D_INT8_ATTN")}
     earlier = calibration.load() or {}
     if all(earlier.get(key) == value for key, value in record.items()):
-        record.update({key: earlier[key] for key in ("triton", "flex_gemm") if key in earlier})
+        record.update({key: earlier[key] for key in ("triton", "flex_gemm") if isinstance(earlier.get(key), dict)})
+    _repair_rocm_caches(record, props.name)
     grid = {shape: (bucket, bucket) for shape, bucket in sizes.items()}
     # The bunker's VAE used these ten widths in fp32. The sampler, shape
     # encoder and Pixal3D decoder also need the fp16 tiles above.
@@ -614,16 +782,16 @@ def _calibrate_rocm(device: Any, version: int, skip: set[str]) -> int:
            (256, 8), (256, 128), (128, 128), (128, 8), (128, 40))
     if "triton" not in skip:
         progress(0, "compiling the Pixal3D and Hi3D sampler kernels on ROCm")
-        _timed("triton", lambda: _triton(device), record)
+        _timed("triton", lambda: _rocm_cached_step(lambda: _rocm_triton(device)), record)
     if "convolutions" not in skip:
         progress(0.2, "warming Pixal3D and Hi3D sparse convolutions in fp16 and fp32")
         # The runtime reads this section to find a measured tile of the same
         # shape and dtype for row counts outside the install's memory budget.
-        _timed("flex_gemm", lambda: tuning.calibrate(device, say=say, grid=grid, drop=False, fp32_shapes=vae), record)
+        _timed("flex_gemm", lambda: _rocm_cached_step(lambda: _rocm_conv(device, grid, vae, props.name)), record)
     triton = record.get("triton") or {}
-    sampler_ok = bool(triton.get("warmed")) and all("error" not in step for step in triton["warmed"].values())
+    sampler_ok = triton.get("ok") is True and bool(triton.get("cache_files"))
     result = record.get("flex_gemm") or {}
-    conv_ok = len(result.get("keys", ())) == len(grid)
+    conv_ok = result.get("ok") is True and bool(result.get("cache_keys"))
     record["complete"] = conv_ok and sampler_ok
     where = calibration.save(record)
     if (conv_ok or "convolutions" in skip) and (sampler_ok or "triton" in skip):
